@@ -1,0 +1,1243 @@
+---
+title: "Determinantes de la calidad percibida del vino: precio, características del producto y puntuaciones en Wine Enthusiast"
+subtitle: "Trabajo de Microeconometría. Máster Universitario en Investigación en Economía. UNED. Curso 2025-2026"
+author: "Rafael Palomino Rodríguez"
+date: "Junio 2026"
+lang: es
+
+toc: false
+number-sections: false
+
+format:
+  html:
+    code-fold: false
+    code-tools: false
+    theme: cosmo
+    embed-resources: true
+
+execute:
+  echo: false
+  warning: false
+  message: false
+
+editor:
+  markdown:
+    wrap: sentence
+---
+
+```{r}
+
+# Carga de librerías
+
+library(dplyr)
+library(ggplot2)
+library(forcats)
+library(stringr)
+library(broom)
+library(modelsummary)
+library(modelsummary)
+library(pscl)
+library(gt)
+library(marginaleffects)
+library(tidyr)
+
+# Funciones
+
+glance_custom <- function(model) {
+
+  data.frame(
+    "Observaciones" = nobs(model),
+    "Null deviance" = round(model$null.deviance, 0),
+    "Residual deviance" = round(model$deviance, 0),
+    "AIC" = round(AIC(model), 0),
+    "Pseudo R² (McFadden)" = round(pscl::pR2(model)["McFadden"], 3)
+  )
+
+}
+
+tabla_gt <- function(tabla, titulo, nombre_variable) {
+
+  tabla %>%
+    gt() %>%
+    tab_header(
+      title = md(paste0("**", titulo, "**"))
+    ) %>%
+    cols_label(
+      !!nombre_variable := nombre_variable,
+      Frecuencia = "Frecuencia",
+      Porcentaje = "%"
+    ) %>%
+    fmt_number(
+      columns = Frecuencia,
+      decimals = 0
+    ) %>%
+    fmt_number(
+      columns = Porcentaje,
+      decimals = 2
+    )
+
+}
+
+tabla_frecuencias <- function(data, variable, n = 20) {
+
+  data %>%
+    count({{ variable }}, name = "Frecuencia") %>%
+    mutate(
+      Porcentaje = round(100 * Frecuencia / sum(Frecuencia), 2)
+    ) %>%
+    arrange(desc(Frecuencia)) %>%
+    slice_head(n = n)
+
+}
+
+# Carga de ficheros originales
+datos_originales_1 <- read.csv("winemag-data_first150k.csv", header = TRUE)
+datos_originales_2 <- read.csv("winemag-data-130k-v2.csv", header = TRUE)
+
+# Identificación del origen
+datos_originales_1$source <- "datos_1"
+datos_originales_2$source <- "datos_2"
+
+# Unificación
+datos <- bind_rows(datos_originales_1, datos_originales_2)
+
+datos <- datos |>
+  mutate(across(
+    where(is.character),
+    ~ str_replace_all(.x, "Kerin O’Keefe", "Kerin O'Keefe")
+  ))
+
+# Limpieza de cadenas vacías y conversión de tipos
+datos <- datos %>%
+  mutate(across(where(is.character), ~ na_if(trimws(.), ""))) %>%
+  mutate(
+    country = as.factor(country),
+    province = as.factor(province),
+    region_1 = as.factor(region_1),
+    region_2 = as.factor(region_2),
+    variety = as.factor(variety),
+    winery = as.factor(winery),
+    taster_name = as.factor(taster_name),
+    points = as.numeric(points),
+    price = as.numeric(price)
+  )
+
+# Eliminación de duplicados. En caso de duplicados, nos quedamos con los datos del dataset que incluyen la información del catador
+datos <- datos %>%
+  arrange(desc(source == "datos_2")) %>%
+  distinct(country, description, designation, points, price, province,
+           region_1, region_2, variety, winery, .keep_all = TRUE) %>%
+  droplevels()
+
+# Variable dependiente binaria
+datos <- datos %>%
+  mutate(high_score = ifelse(points >= 90, 1, 0))
+
+# Muestra utilizada en los modelos - eliminamos los que tienen el precio o los puntos vacíos, y nos quedamos con los que tengan el valor del precio en positivo
+datos_modelo <- datos %>%
+  filter(!is.na(price), price > 0, !is.na(points), !is.na(taster_name), !is.na(country), !is.na(variety))
+
+```
+
+
+# Abstract
+
+El presente trabajo analiza la relación entre el precio del vino y la probabilidad de obtener una puntuación alta en las valoraciones de *Wine Enthusiast*. Para ello se utiliza una muestra de 88.265 vinos procedente de la base de datos *Wine Reviews Dataset* (Zynicide, 2017), que contiene información sobre precios, puntuaciones, país de origen, variedad, catador y descripciones textuales de las catas.
+
+La calidad percibida se aproxima mediante una variable binaria que identifica los vinos con una puntuación igual o superior a 90 puntos. Sobre esta base se estiman modelos logit sucesivos que incorporan progresivamente controles por país, catador, variedad y características organolépticas extraídas mediante tratamiento de texto con inteligencia artificial.
+
+Los resultados muestran una asociación positiva, elevada y estadísticamente significativa entre el precio y la probabilidad de obtener una puntuación alta. En el modelo más completo, el coeficiente asociado al logaritmo del precio alcanza un valor de 2,461 (p<0,001), lo que implica que duplicar el precio multiplica aproximadamente por 5,5 las probabilidades relativas (*odds*) de obtener una valoración alta. Asimismo, los resultados permanecen estables al utilizar umbrales alternativos de 88 y 92 puntos y al estimar un modelo lineal con la puntuación continua como variable dependiente.
+
+En conjunto, la evidencia sugiere que el precio contiene información relevante sobre la calidad percibida por los expertos incluso después de controlar por características observables del vino y de los catadores, aunque la naturaleza observacional de los datos impide interpretar esta relación en términos estrictamente causales.
+
+**Palabras clave:** puntuaciones de vino; precio del vino; calidad percibida; modelos logit; características organolépticas; Wine Enthusiast.
+
+# Introducción
+
+El vino constituye un sector relevante dentro de la industria agroalimentaria y tiene especial importancia en países productores como España, Francia, Italia, Portugal o Estados Unidos.
+
+Además de su dimensión productiva y comercial, el mercado del vino presenta una característica especialmente interesante desde el punto de vista económico: la calidad del producto no siempre es fácilmente observable antes de la compra. Al igual que ocurre en otros muchos productos (a través por ejemplo de las reseñas en plataformas como Amazon), el consumidor de vino busca referencias que le permita decidir su compra frecuentemente en listas de puntuaciones otorgadas por críticos especializados y publicaciones del sector (como por ejemplo los puntos Parker o la publicación usada como base en el presente trabajo).
+
+Los consumidores pueden utilizar variables observables, como el precio, el origen, la variedad o la reputación del productor, para valorar con antelación la calidad del producto que adquieren. En el caso del vino, esta cuestión es especialmente relevante, ya que el precio puede reflejar tanto características objetivas del producto como elementos de reputación, posicionamiento comercial o expectativas de calidad.
+
+Por ello, resulta interesante analizar si los vinos más caros tienen una mayor probabilidad de recibir puntuaciones elevadas y si esta relación se mantiene cuando se controlan otras características observables del vino.
+
+El presente trabajo se centra en las puntuaciones otorgadas por *Wine Enthusiast* y utiliza una base de datos amplia de reseñas de vinos.
+
+La pregunta de investigación principal es la siguiente:
+
+**¿Hasta qué punto el precio de un vino está asociado a una mayor probabilidad de obtener una puntuación alta en la escala de *Wine Enthusiast*, una vez controladas otras características del producto?**
+
+De forma complementaria, se analiza si otras variables observables, como el país, la variedad de uva, el catador y las características organolépticas extraídas de la descripción textual, contribuyen a explicar la probabilidad de obtener una puntuación elevada.
+
+## Hipótesis de trabajo
+
+A partir de la literatura sobre economía del vino y de la relevancia de las puntuaciones como señal de calidad en este mercado, se plantean las siguientes hipótesis:
+
+**H1.** Existe una asociación positiva entre el precio del vino y la probabilidad de obtener una puntuación alta.
+
+**H2.** Las características observables del vino, como el país de origen, la variedad de uva y el catador, están asociadas de forma significativa con la probabilidad de obtener una puntuación alta.
+
+**H3.** Las características organolépticas identificadas a partir de la descripción textual del vino tienen capacidad explicativa propia más allá de las variables estructurales del vino.
+
+El análisis se plantea como un estudio de asociación, no como una estimación causal.
+
+Una limitación relevante es la posible endogeneidad del precio, ya que éste puede estar determinado simultáneamente por la calidad percibida, la reputación del productor, el posicionamiento comercial y las propias expectativas de puntuación.
+
+Por tanto, los resultados deben interpretarse como relaciones condicionales entre variables y no como efectos causales directos.
+
+# Revisión de la literatura
+
+## Precio, calidad y características del vino
+
+La relación entre el precio y la calidad del vino ha sido ampliamente estudiada mediante modelos hedónicos. Los trabajos de Combris, Lecocq y Visser (1997, 2000) analizaron los mercados de los vinos de Burdeos y Borgoña, estimando funciones de precio hedónico que incluían tanto características objetivas observables en la etiqueta (denominación de origen, añada, productor) como características organolépticas obtenidas mediante catas profesionales. Su principal hallazgo es que el precio de mercado está esencialmente determinado por las características objetivas de la etiqueta, mientras que las puntuaciones asignadas por los catadores responden principalmente a las características sensoriales del vino. Este resultado apunta a una desconexión entre lo que determina el precio y lo que determina la calidad percibida por expertos, lo que tiene implicaciones directas para el presente trabajo.
+
+Lecocq y Visser (2006) profundizaron en esta cuestión utilizando varios conjuntos de datos sobre vinos franceses, confirmando que las características observables en la etiqueta —y no las sensoriales— explican la mayor parte de las diferencias de precio entre vinos. Este resultado es relevante para justificar las elecciones metodológicas del presente trabajo, en particular el tratamiento de las puntuaciones como variable dependiente y no como determinante del precio.
+
+## Puntuaciones de expertos como señales de calidad
+
+Otra línea de investigación ha estudiado el papel de los expertos y críticos especializados en mercados con fuertes asimetrías de información. Ashenfelter (2008) mostró que las condiciones climáticas durante la temporada de crecimiento permiten predecir con notable precisión la calidad y el precio de las añadas de Burdeos, cuestionando así el valor informativo adicional de las valoraciones de los críticos especializados. Por su parte, Oczkowski (1994, 2001) desarrolló modelos hedónicos para el mercado australiano, siendo uno de los primeros en incorporar valoraciones de expertos como medida de calidad intrínseca del vino, y analizando además los problemas derivados de posibles errores de medición en este tipo de modelos.
+
+La relevancia económica de las puntuaciones de los críticos justifica el interés por identificar los factores asociados a la obtención de valoraciones elevadas. En consecuencia, este trabajo adopta como variable de interés la probabilidad de que un vino alcance una puntuación considerada alta dentro de la escala utilizada por Wine Enthusiast.
+
+## Expectativas, percepción y evaluación del vino
+
+La literatura más reciente ha puesto de manifiesto que las valoraciones de los catadores pueden verse influidas no solo por las características intrínsecas del vino, sino también por la información previa disponible. Masset y Raub (2023) realizaron una serie de experimentos de cata a ciegas en los que varios grupos de catadores evaluaron vinos idénticos bajo condiciones de información distintas —recibiendo o no datos sobre precio, reputación o valoraciones previas—. Sus resultados muestran que dicha información modifica las expectativas de los participantes y, con ello, sus evaluaciones, hasta el punto de alterar el ranking entre vinos que eran físicamente indistinguibles.
+
+Por su parte, Goldstein et al. (2008), a partir de una muestra de más de 6.000 catas a ciegas, encontraron que la correlación entre precio y valoración es pequeña y negativa entre consumidores no expertos, lo que sugiere que, en ausencia de información sobre el precio, los consumidores en promedio no disfrutan más de los vinos más caros. Para catadores con formación específica, sin embargo, los autores encuentran indicios de una relación no negativa entre precio y disfrute. Este resultado es relevante para el presente trabajo, dado que las puntuaciones de Wine Enthusiast son emitidas por catadores profesionales, lo que hace que el patrón observado pueda diferir del correspondiente al consumidor medio.
+
+La presente investigación se sitúa en este contexto y analiza hasta qué punto el precio mantiene capacidad explicativa sobre las puntuaciones otorgadas por expertos, una vez controladas características del vino, del país de origen, de la variedad, del catador y de la descripción organoléptica contenida en las reseñas. A diferencia de los trabajos centrados en la determinación de los precios del vino, este estudio toma como variable de interés la probabilidad de obtener una puntuación elevada en la escala de Wine Enthusiast, utilizando una base de datos de gran tamaño e incorporando información textual extraída de las propias reseñas de los catadores.
+
+# Datos
+
+## Fuente de datos
+
+La base de datos utilizada es:
+
+Zynicide. (2017). *Wine Reviews dataset*. Kaggle. https://www.kaggle.com/datasets/zynicide/wine-reviews
+
+Esta base de datos recopila reseñas de vinos publicadas por *Wine Enthusiast* e incluye información sobre el país de origen, descripción textual, designación, puntuación, precio, provincia o región, variedad de uva, bodega, catador y título de la reseña.
+
+El trabajo parte de los dos ficheros principales disponibles en la fuente y los unifica en un único conjunto de datos.
+
+La variable dependiente binaria *high_score* se construye asignando valor 1 a los vinos con una puntuación igual o superior a 90 puntos y valor 0 al resto. La elección de este umbral responde a una práctica habitual en la industria del vino, donde los 90 puntos suelen considerarse el límite a partir del cual un vino recibe una valoración especialmente favorable. No obstante, esta decisión es necesariamente arbitraria, ya que la escala de 100 puntos popularizada por Robert Parker no posee un significado métrico estricto y las diferencias entre puntuaciones consecutivas no son siempre fácilmente interpretables. Además, la distribución de las puntuaciones se concentra en un intervalo relativamente estrecho, por lo que umbrales alternativos podrían resultar igualmente razonables. La literatura ha cuestionado tanto la fiabilidad de las valoraciones de expertos como la interpretación de las escalas de puntuación empleadas en el sector vitivinícola (Hodgson, 2008; Hodgson, 2009; Marks, 2018). Por este motivo, se realiza posteriormente un análisis de robustez utilizando puntos de corte alternativos de 88 y 92 puntos para comprobar la estabilidad de los resultados.
+
+## Proceso de depuración
+
+La limpieza de datos incluye la unificación de los ficheros disponibles, la eliminación de duplicados y la conversión de variables a sus tipos adecuados.
+
+Se prioriza el segundo fichero (winemag-data-130k-v2.csv) cuando existen duplicados, ya que contiene información adicional sobre el catador.
+
+Finalmente, se restringe la muestra a observaciones con precio positivo, puntuación, país y variedad disponible y registros que tengan valor en la variable *taster_name*, ya que como se verá en el desarrollo del estudio la influencia de dicha variable es significativa.
+
+Con el fin de garantizar la comparabilidad entre modelos, todas las estimaciones se realizaron sobre la misma muestra de observaciones con información completa para las variables incluidas en el análisis
+
+## Construcción de variables
+
+A partir de la base de datos original se construyeron diversas variables para el análisis econométrico. Como se ha comentado previamente, la variable dependiente principal (*high_score*) toma valor 1 cuando el vino obtiene una puntuación igual o superior a 90 puntos y 0 en caso contrario.
+
+El precio se transformó mediante logaritmos naturales (*log(price)*) con el fin de reducir la asimetría de la distribución y facilitar la interpretación de los resultados en términos de cambios porcentuales.
+
+Las variables categóricas de país de origen, variedad de uva y catador se agruparon en categorías homogéneas para evitar problemas derivados de la existencia de niveles con muy pocas observaciones. Asimismo, se construyeron variables binarias que identifican la presencia de determinadas características organolépticas en las descripciones textuales de los vinos, tales como notas frutales, cítricas, especiadas, de madera, taninos, dulzor, acidez o frutos rojos.
+
+Estas variables permiten analizar conjuntamente el papel del precio, las características observables del vino y la información contenida en las reseñas de los catadores como determinantes de la calidad percibida.
+
+El anexo A1 detalla un análisis descriptivo de las variables usadas en el estudio
+
+# Metodología
+
+## Especificación econométrica
+
+Dado que la variable dependiente es binaria, se utiliza un modelo logit, en el que la especificación general puede escribirse como:
+
+$P(y_i = 1) = F(\beta_0 + \beta_1 precio_i + \beta_2X_i)$
+
+Donde $y_i$ toma el valor de 1 si la puntuación es mayor a 90, y $X_i$ representa el conjunto de variables de control incorporadas progresivamente.
+
+El modelo logit es adecuado porque garantiza probabilidades estimadas entre 0 y 1 y permite interpretar los coeficientes en términos de log-odds u odds ratios. Aunque el modelo probit constituye una alternativa habitual, el logit se adopta como especificación principal por su mayor facilidad de interpretación.
+
+Para contrastar las hipótesis descritas anteriormente, el trabajo se plantea con una estrategia progresiva de estimación:
+
+- **Modelo 1:** relación entre `high_score` y `log(price)`.
+
+- **Modelo 2:** incorporación de país agrupado (países con menos representación se agruparán en una categoría residual) y catador.
+
+- **Modelo 3:** incorporación de variedad agrupada (variedades con menos representación se agruparán en una categoría residual).
+
+- **Modelo 4:** incorporación de variables organolépticas derivadas de la descripción textual.
+
+### Modelo 1.- Relación básica entre precio y puntuación
+
+En primer lugar, se estimará un modelo sencillo en el que la variable dependiente será la probabilidad de que un vino obtenga una puntuación alta, explicada únicamente por el precio.
+
+$P(y_i = 1) = F(\beta_0 + \beta_1 precio_i)$
+
+donde $y_i$ como ya se ha indicado es una variable binaria que indica si el vino tiene una puntuación alta.
+
+Este modelo permitirá medir la relación bruta entre ambas variables.
+
+### Modelo 2.- Modelo con controles básicos
+
+En una segunda etapa, se incorporarán variables de control relacionadas con las características del vino y su contexto de producción y comercialización:
+
+- zona geográfica (país)
+
+- catador
+
+La especificación general sería:
+
+$P(y_i = 1) = F(\beta_0 + \beta_1 precio_i + \beta_2 X_i)$
+
+donde $X_i$ en este caso representa el conjunto de variables de control (nuevamente $y_i$ es una variable binaria que indica si el vino tiene una puntuación alta).
+
+Este modelo permitirá analizar si la relación entre precio y puntuación se mantiene una vez consideradas otras características observables del producto.
+
+### Modelo 3.- Modelo ampliado con variedad agrupada
+
+Posteriormente, se incorporará como nueva variable de control la variedad agrupada, con la misma especificación indicada en el punto anterior.
+
+### Modelo 4.- Modelo ampliado con características organolépticas
+
+Finalmente, se añadirá al modelo información derivada del campo de descripción textual del vino.
+
+A partir de dicho texto se construirán variables categóricas que recojan la presencia de ciertos atributos organolépticos, como aromas frutales, notas de madera, especias, cuerpo, taninos o acidez.
+
+Debe señalarse, no obstante, que estas variables textuales no deben interpretarse como medidas objetivas y exógenas de las características organolépticas del vino. La descripción textual y la puntuación son producidas por el mismo catador dentro del mismo proceso de evaluación. Por tanto, los términos empleados en la reseña pueden reflejar no solo atributos sensoriales del vino, sino también la valoración subjetiva que el propio catador realiza. Por ejemplo, un vino al que se concede una puntuación elevada puede ir acompañado de una descripción más favorable o entusiasta, con mayor presencia de términos positivos. En consecuencia, las variables construidas a partir de `description` deben entenderse como indicadores del lenguaje empleado en la reseña y no como controles estrictamente exógenos de la calidad intrínseca del vino.
+
+La especificación ampliada sería:
+
+$P(y_i = 1) = F(\beta_0 + \beta_1 precio_i + \beta_2 X_i + \beta_3 Z_i)$
+
+donde $Z_i$ representa las variables organolépticas construidas a partir de la descripción.
+
+Este cuarto modelo permitirá comprobar si el efecto del precio sigue siendo relevante incluso al incorporar una descripción más detallada del vino.
+
+
+# Resultados
+
+## Representación gráfica relación precio (logaritmo) y puntuación
+
+```{r}
+ggplot(datos_modelo, aes(x = log(price), y = points)) +
+  geom_bin2d() +
+  geom_smooth(method = "lm", color = "black") +
+  labs(
+    title = "Figura 1.- Relación entre precio y puntuación del vino",
+    x = "Logaritmo del precio",
+    y = "Puntuación"
+  ) +
+  theme_minimal()
+```
+
+La Figura 1 muestra la relación entre el logaritmo del precio y la puntuación mediante un gráfico de densidad bidimensional (*bin2d*). Cada rectángulo representa un intervalo de valores de precio y puntuación, mientras que la intensidad del color indica el número de observaciones contenidas en dicha celda. Los tonos más claros corresponden a una mayor concentración de vinos y los tonos más oscuros a una menor frecuencia. La línea negra representa la tendencia media estimada entre ambas variables.
+
+El análisis descriptivo muestra una relación positiva entre el logaritmo del precio y la puntuación. No obstante, esta relación inicial no controla por otras características del vino, por lo que debe interpretarse únicamente como una primera aproximación.
+
+```{r}
+
+# Cálculo de los modelos
+
+# Modelo 1
+
+modelo_1 <- glm(
+  high_score ~ log(price),
+  data = datos_modelo,
+  family = binomial
+)
+
+# Modelo 2
+
+datos_modelo2 <- datos_modelo %>%
+  mutate(
+    country_group = fct_lump_min(country, min = 500, other_level = "Other"),
+    country_group = relevel(country_group, ref = "France")
+  )
+
+modelo_2 <- glm(
+  high_score ~ log(price) + country_group + taster_name,
+  data = datos_modelo2,
+  family = binomial
+)
+
+# Modelo 3
+
+datos_modelo3 <- datos_modelo2 %>%
+  mutate(
+    variety_group = fct_lump_min(variety, min = 1000, other_level = "Other")
+  )
+
+modelo_3 <- glm(
+  high_score ~ log(price) + country_group + taster_name + variety_group,
+  data = datos_modelo3,
+  family = binomial
+)
+
+# Modelo 4
+
+keywords <- list(
+  fruity  = "fruit|fruity",
+  citrus  = "citrus|lemon|lime",
+  oak     = "oak|oaky",
+  tannin  = "tannin",
+  spice   = "spice|pepper|clove",
+  sweet   = "sweet",
+  acid    = "acid|acidity|fresh",
+  mineral = "mineral",
+  floral  = "floral",
+  berry   = "berry"
+)
+
+for (var in names(keywords)) {
+  datos_modelo3[[var]] <- ifelse(
+    str_detect(datos_modelo3$description,
+               regex(keywords[[var]], ignore_case = TRUE)),
+    1, 0
+  )
+}
+
+freq_keywords <- colMeans(datos_modelo3[, names(keywords)], na.rm = TRUE)
+
+modelo_4 <- glm(
+  high_score ~ log(price) + country_group + taster_name + variety_group +
+    fruity + citrus + oak + tannin + spice + sweet + acid + berry,
+  data = datos_modelo3,
+  family = binomial
+)
+
+# Analisis de robustez (MCO)
+
+modelo_mco <- lm(
+  points ~ log(price) + country_group + taster_name + variety_group +
+    fruity + citrus + oak + tannin + spice + sweet + acid + berry,
+  data = datos_modelo3
+)
+
+# Análisis de robustez (umbral)
+
+datos_modelo3$high_score_88 <- ifelse(datos_modelo3$points >= 88, 1, 0)
+
+datos_modelo3$high_score_92 <- ifelse(datos_modelo3$points >= 92, 1, 0)
+
+modelo_4_88 <- glm(
+  high_score_88 ~ log(price) + country_group + taster_name +
+    variety_group + fruity + citrus + oak + tannin +
+    spice + sweet + acid + berry,
+  data = datos_modelo3,
+  family = binomial
+)
+
+modelo_4_92 <- glm(
+  high_score_92 ~ log(price) + country_group + taster_name +
+    variety_group + fruity + citrus + oak + tannin +
+    spice + sweet + acid + berry,
+  data = datos_modelo3,
+  family = binomial
+)
+
+```
+
+## Comparación entre modelos
+
+La tabla 1 presenta una comparación de las cuatro especificaciones principales. Por razones de legibilidad, se incluyen los coeficientes más representativos asociados al país, catador y variedad, aunque estos controles se incluyen en los modelos correspondientes.
+
+```{r}
+
+#| echo: false
+#| message: false
+#| warning: false
+
+modelos <- list(
+  "Modelo 1" = modelo_1,
+  "Modelo 2" = modelo_2,
+  "Modelo 3" = modelo_3,
+  "Modelo 4" = modelo_4
+)
+
+# Indicadores adicionales de ajuste
+gof_extra <- data.frame(
+  term = c(
+    "Observaciones",
+    "Null deviance",
+    "Residual deviance",
+    "AIC",
+    "Pseudo R² (McFadden)"
+  ),
+  "Modelo 1" = c(
+    nobs(modelo_1),
+    round(modelo_1$null.deviance, 0),
+    round(modelo_1$deviance, 0),
+    round(AIC(modelo_1), 0),
+    round(suppressMessages(suppressWarnings(pscl::pR2(modelo_1)["McFadden"])), 3)
+  ),
+  "Modelo 2" = c(
+    nobs(modelo_2),
+    round(modelo_2$null.deviance, 0),
+    round(modelo_2$deviance, 0),
+    round(AIC(modelo_2), 0),
+    round(suppressMessages(suppressWarnings(pscl::pR2(modelo_2)["McFadden"])), 3)
+  ),
+  "Modelo 3" = c(
+    nobs(modelo_3),
+    round(modelo_3$null.deviance, 0),
+    round(modelo_3$deviance, 0),
+    round(AIC(modelo_3), 0),
+    round(suppressMessages(suppressWarnings(pscl::pR2(modelo_3)["McFadden"])), 3)
+  ),
+  "Modelo 4" = c(
+    nobs(modelo_4),
+    round(modelo_4$null.deviance, 0),
+    round(modelo_4$deviance, 0),
+    round(AIC(modelo_4), 0),
+    round(suppressMessages(suppressWarnings(pscl::pR2(modelo_4)["McFadden"])), 3)
+  )
+)
+
+modelsummary(
+  modelos,
+  exponentiate = FALSE,
+  stars = TRUE,
+  statistic = "std.error",
+  coef_map = c(
+    "log(price)" = "Log(precio)",
+
+    "country_groupAustralia" = "Australia",
+    "country_groupPortugal" = "Portugal",
+    "country_groupSouth Africa" = "Sudáfrica",
+    "country_groupUS" = "Estados Unidos",
+    "country_groupOther" = "Otros países",
+
+    "taster_nameJim Gordon" = "Catador: Jim Gordon",
+    "taster_nameMatt Kettmann" = "Catador: Matt Kettmann",
+    "taster_namePaul Gregutt" = "Catador: Paul Gregutt",
+    "taster_nameVirginie Boone" = "Catador: Virginie Boone",
+
+    "variety_groupRiesling" = "Riesling",
+    "variety_groupPortuguese Red" = "Portuguese Red",
+    "variety_groupCabernet Sauvignon" = "Cabernet Sauvignon",
+    "variety_groupSangiovese" = "Sangiovese",
+
+    "fruity" = "Notas frutales",
+    "citrus" = "Cítricos",
+    "oak" = "Madera",
+    "tannin" = "Taninos",
+    "spice" = "Especias",
+    "sweet" = "Dulzor",
+    "acid" = "Acidez/frescura",
+    "berry" = "Frutos rojos"
+  ),
+  gof_omit = ".*",
+  add_rows = gof_extra,
+  title = "Tabla 1. Resultados de los modelos logit"
+)
+
+```
+
+## Modelo 1: relación básica entre precio y puntuación
+
+
+```{r}
+ggplot(datos_modelo, aes(x = log(price), y = high_score)) +
+  geom_smooth(method = "glm", method.args = list(family = "binomial")) +
+  labs(
+    title = "Figura 2.- Probabilidad estimada de alta puntuación según logaritmo del precio",
+    x = "Logaritmo del precio",
+    y = "Probabilidad estimada de high_score"
+  ) +
+  theme_minimal()
+```
+
+El coeficiente asociado a la variable logaritmo del precio es positivo y elevado (2,216), estadísticamente significativo, lo que indica que existe una relación positiva entre el precio del vino y la probabilidad de obtener una puntuación alta.
+
+Dado que el modelo está especificado en términos logarítmicos, el coeficiente puede interpretarse como el efecto de un cambio porcentual en el precio sobre el logaritmo de las odds de obtener una alta puntuación. En concreto, un incremento del 1% en el precio del vino se asocia aproximadamente con un aumento de 0,022 unidades en el logaritmo de las odds de obtener una puntuación alta. Equivalentemente, un incremento del 1% en el precio incrementa aproximadamente un 2.2% las odds de obtener una puntuación alta.
+
+Este resultado justifica la hipótesis de que los vinos más caros tienden a ser percibidos como de mayor calidad, aunque el modelo no permite establecer una relación causal directa.
+
+Por otro lado, la reducción de la deviance (en los modelos logit, la deviance constituye una medida del ajuste del modelo análoga a la suma de residuos al cuadrado (RSS) utilizada en regresión lineal, de manera que valores menores de deviance indican un mejor ajuste a los datos) desde 118.427 en el modelo nulo hasta 90.243 en el modelo estimado muestra que el precio aporta una capacidad explicativa sustancial sobre la probabilidad de obtener una puntuación alta. No obstante, el valor todavía elevado de la deviance residual sugiere que existen otros factores relevantes no capturados por este modelo simple.
+
+
+En términos de odds, duplicar el precio se asocia con un incremento importante en las odds de obtener una puntuación alta.
+
+Este modelo no incluye controles, por lo que parte de esta relación puede estar capturando diferencias en país, variedad, catador u otras características del vino.
+
+
+```{r}
+
+avg <- avg_slopes(modelo_1)
+
+```
+
+Como comprobación adicional de la magnitud económica del efecto, se calcularon los efectos marginales promedio (Average Marginal Effects, AME). Los resultados indican que un incremento de una unidad monetaria en el precio se asocia, en promedio, con un aumento de 0,0146 en la probabilidad de obtener una puntuación alta (IC95%: 0,0144–0,0147). Expresado en términos más intuitivos, un aumento de 10 euros en el precio se asocia aproximadamente con un incremento de 14,6 puntos porcentuales en la probabilidad de obtener una puntuación elevada.
+
+### Cálculos de probabilidades
+
+```{r}
+
+# función de probabilidad
+prob <- function(price) {
+  1 / (1 + exp(-(-7.852 + 2.216 * log(price))))
+}
+
+# ejemplos
+# prob(10)
+# 
+# prob(20)
+# 
+# prob(50)
+# 
+# prob(100)
+
+precios <- seq(5, 200, by = 1)
+
+df_plot <- data.frame(
+  price = precios,
+  prob = prob(precios)
+)
+
+ggplot(df_plot, aes(x = price, y = prob)) +
+  geom_line() +
+  labs(
+    title = "Figura 3.- Probabilidad de alta puntuación según precio (niveles)",
+    x = "Precio",
+    y = "Probabilidad"
+  ) +
+  theme_minimal()
+
+```
+
+La probabilidad de que un vino obtenga una puntuación alta aumenta de forma muy significativa con el precio.
+
+Mientras que un vino de 10 euros presenta una probabilidad reducida (en torno al 6%), esta probabilidad aumenta hasta aproximadamente el 23% para vinos de 20 euros, el 69% para vinos de 50 euros y supera el 91% para vinos de 100 euros. Estos resultados muestran una relación muy intensa entre el precio y la probabilidad de obtener una puntuación elevada.
+
+No obstante, esta relación debe interpretarse con cautela, ya que el modelo no incluye variables de control relevantes como el tipo de vino, la región o la bodega.
+
+Por tanto, el efecto del precio puede estar capturando diferencias en calidad subyacente y no necesariamente un efecto causal directo.
+
+
+```{r}
+
+
+
+```
+
+## Modelo 2: incorporación de país y catador
+
+Algunas variables disponibles presentan un número de categorías muy elevado. Por ejemplo, `winery`, `province` o `region_1` tienen muchos niveles, lo que puede generar problemas de sobreparametrización, estimaciones inestables y coeficientes difíciles de interpretar. Por ello, el análisis incorpora de forma inicial dos controles manejables y relevantes: país de origen y catador. Se considera además que la variable país de origen ya incorpora información relacionada con otras variables geográficas.
+
+Para evitar categorías de país con muy pocas observaciones, se agrupan los países con menos de 500 registros en una categoría residual denominada `Other`. Francia se fija como categoría de referencia para facilitar la interpretación económica.
+
+La introducción de país agrupado y catador no elimina la asociación entre precio y puntuación. El coeficiente del logaritmo del precio permanece positivo, elevado y altamente significativo (incluso aumenta). Esto sugiere que la relación entre precio y puntuación no se explica únicamente por diferencias entre países o por diferencias sistemáticas entre catadores.
+
+La tabla 2 muestra la distribución por países de la base de datos empleada.
+
+```{r}
+
+tabla_country <- datos_modelo2 %>%
+  count(country_group, name = "Frecuencia") %>%
+  mutate(
+    Porcentaje = round(100 * Frecuencia / sum(Frecuencia), 2)
+  ) %>%
+  arrange(desc(Frecuencia))
+
+tabla_country %>%
+  gt() %>%
+  tab_header(
+    title = md("Tabla 2.- Distribución de países")
+  ) %>%
+  cols_label(
+    country_group = "País",
+    Frecuencia = "Frecuencia",
+    Porcentaje = "%"
+  ) %>%
+  fmt_number(
+    columns = Frecuencia,
+    decimals = 0
+  ) %>%
+  fmt_number(
+    columns = Porcentaje,
+    decimals = 2
+  )
+
+```
+
+Los coeficientes de `country_group` se interpretan respecto a Francia.
+
+Algunos países presentan una mayor probabilidad relativa de obtener puntuaciones altas, mientras que otros muestran una probabilidad menor, manteniendo constantes precio y catador. Además, varios coeficientes asociados a `taster_name` son significativos y de magnitud elevada, lo que sugiere heterogeneidad en los criterios de evaluación de los distintos catadores.
+
+A modo ilustrativo, la figura 4 representa un conjunto de gráficos de caja y bigotes con la distribución por catador.
+
+```{r}
+ggplot(datos_modelo, aes(x = taster_name, y = points)) +
+  geom_boxplot() +
+  theme_minimal() +
+  labs(
+    title = "Figura 4.- Distribución de points por taster",
+    x = "Taster",
+    y = "Points"
+  ) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+Con el fin de interpretar correctamente los coeficientes asociados a los catadores, resulta útil analizar la distribución de los vinos evaluados por cada uno de ellos. La Tabla 3 presenta la distribución porcentual de los países de origen de los vinos revisados por cada catador. Este análisis permite distinguir entre un posible efecto de “generosidad” o “severidad” en las puntuaciones y un efecto derivado de la especialización temática o geográfica de cada evaluador.
+
+```{r}
+
+tabla_catador_pais <- datos_modelo2 %>%
+  count(taster_name, country_group) %>%
+  group_by(taster_name) %>%
+  mutate(
+    porcentaje = round(100 * n / sum(n), 1)
+  ) %>%
+  ungroup() %>%
+  select(-n) %>%
+  pivot_wider(
+    names_from = country_group,
+    values_from = porcentaje,
+    values_fill = 0
+  )
+
+tabla_catador_pais %>%
+  gt() %>%
+  tab_header(
+    title = md("Tabla 3. Distribución porcentual de países por catador")
+  ) %>%
+  fmt_number(
+    columns = -taster_name,
+    decimals = 1
+  ) %>%
+  cols_label(
+    taster_name = "Catador"
+  ) %>%
+  tab_options(
+    table.font.size = px(11)
+  )
+
+```
+
+Los resultados muestran un elevado grado de especialización entre los catadores de *Wine Enthusiast*. Varios evaluadores concentran prácticamente la totalidad de sus reseñas en un único país o grupo de países. Por ejemplo, Kerin O'Keefe evalúa exclusivamente vinos italianos, mientras que Alexander Peartree, Jim Gordon, Matt Kettmann, Virginie Boone y Fiona Adams se centran casi exclusivamente en vinos estadounidenses. Del mismo modo, Roger Voss evalúa principalmente vinos franceses (71,1%) y portugueses (24,1%), mientras que Anne Krebiehl MW concentra sus reseñas en vinos austríacos (57,4%) y franceses (40,4%).
+
+Otros catadores presentan perfiles más diversificados, aunque igualmente especializados en determinadas áreas geográficas. Michael Schachner revisa principalmente vinos españoles (43,1%), chilenos (28,8%) y argentinos (25,2%), mientras que Lauren Buzzeo combina vinos sudafricanos (52,1%) y franceses (34,5%). Joe Czerwinski es probablemente el evaluador con una distribución más equilibrada entre distintos países productores.
+
+Estos resultados sugieren que los coeficientes asociados a los catadores no deben interpretarse únicamente como diferencias en la severidad o generosidad de las puntuaciones. Una parte relevante de la heterogeneidad observada probablemente refleja la especialización geográfica de cada evaluador y las características particulares de los vinos que revisa. En consecuencia, los efectos estimados para los catadores capturan simultáneamente diferencias individuales en los criterios de evaluación y diferencias derivadas de los segmentos del mercado del vino sobre los que cada experto concentra su actividad.
+
+## Modelo 3: incorporación de la variedad
+
+La variable `variety` tiene un número elevado de niveles. Para incorporarla al modelo sin generar una especificación excesivamente compleja, se agrupan las variedades con menos de 1.000 observaciones en una categoría residual. Este criterio permite conservar las variedades más frecuentes y, al mismo tiempo, mejorar la estabilidad de la estimación.
+
+```{r}
+
+tabla_variety_group <- datos_modelo3 %>%
+  count(variety_group, name = "Frecuencia") %>%
+  mutate(
+    Porcentaje = round(100 * Frecuencia / sum(Frecuencia), 2)
+  ) %>%
+  arrange(desc(Frecuencia))
+
+tabla_variety_group %>%
+  gt() %>%
+  tab_header(
+    title = md("Tabla 4.- Distribución de grupos de variedades")
+  ) %>%
+  cols_label(
+    variety_group = "Grupo de variedad",
+    Frecuencia = "Frecuencia",
+    Porcentaje = "%"
+  ) %>%
+  fmt_number(
+    columns = Frecuencia,
+    decimals = 0
+  ) %>%
+  fmt_number(
+    columns = Porcentaje,
+    decimals = 2
+  )
+
+```
+
+El valor de *Residual deviance* baja de 85,957 a 84,731, e igualmente el valor de AIC pasa de 86,021 a 84,839, por lo que la inclusión de la variedad mejora el ajuste del modelo y muestra que existen diferencias significativas en la probabilidad de obtener una puntuación alta según el tipo de vino. Existen diferencias significativas en la probabilidad de obtener puntuaciones altas según la variedad del vino, lo que confirma que las características intrínsecas del producto son un determinante relevante de la calidad percibida.
+
+Algunas variedades presentan una asociación positiva con la probabilidad de alta puntuación, mientras que otras muestran una asociación negativa.
+
+Un resultado relevante es que el coeficiente del precio no se reduce al introducir la variedad, sino que vuelve a aumentar. Esto indica que el precio no está capturando únicamente diferencias en el tipo de vino. Más bien, parece recoger información adicional vinculada a la calidad percibida, la reputación, la escasez o el posicionamiento comercial. Por lo tanto, incluso comparando vinos de la misma variedad, los vinos más caros siguen teniendo muchas más probabilidades de obtener puntuaciones altas.
+
+## Modelo 4: Características organolépticas derivadas del texto
+
+El campo `description` contiene información cualitativa relevante sobre las características sensoriales del vino.Para incorporar esta información al modelo, se construyen variables binarias que identifican la presencia de determinados términos asociados a atributos organolépticos habituales en la evaluación del vino.
+
+Este enfoque se basa en detección de palabras clave. Aunque simplifica la riqueza semántica del texto y no captura matices como negaciones, intensidad o contexto, permite transformar información no estructurada en variables interpretables y utilizables en un modelo econométrico. La selección de términos se realiza atendiendo a tres criterios: relevancia enológica, frecuencia suficiente en la muestra y facilidad de interpretación, y se extraen mediante herramienta de inteligencia artificial (chatGPT), que selecciona las palabras clave en función de los elementos anteriormente mencionados.
+
+```{r}
+
+tabla_keywords <- data.frame(
+  Termino = names(freq_keywords),
+  Porcentaje = round(100 * as.numeric(freq_keywords), 2)
+)
+
+tabla_keywords <- data.frame(
+  Termino = names(freq_keywords),
+  Frecuencia = round(as.numeric(freq_keywords) * nrow(datos_modelo)),
+  Porcentaje = round(100 * as.numeric(freq_keywords), 2)
+)
+
+tabla_keywords %>%
+  arrange(desc(Frecuencia)) %>%
+  gt() %>%
+  tab_header(
+    title = md("Tabla 5.- Frecuencia de términos organolépticos")
+  ) %>%
+  cols_label(
+    Termino = "Término",
+    Frecuencia = "Frecuencia",
+    Porcentaje = "%"
+  ) %>%
+  fmt_number(
+    columns = Frecuencia,
+    decimals = 0
+  ) %>%
+  fmt_number(
+    columns = Porcentaje,
+    decimals = 2
+  )
+
+```
+
+Las variables con frecuencia muy reducida (tabla 5) pueden generar estimaciones menos estables. Por este motivo, `floral` y `mineral` se excluyen del modelo final (por debajo del 10%), mientras que se mantienen las variables con mayor presencia en la muestra: `fruity`, `citrus`, `oak`, `tannin`, `spice`, `sweet`, `acid` y `berry`.
+
+La incorporación de variables derivadas del texto mejora significativamente el ajuste del modelo (el criterio de información AIC vuelve a descender desde 84,839 a 83,918), lo que confirma que la información contenida en las descripciones aporta valor explicativo adicional. Las variables `spice`, `berry`, `acid`, `citrus`, `tannin` y `fruity` presentan coeficientes positivos y estadísticamente significativos, lo que sugiere que los vinos cuyas descripciones mencionan notas especiadas, frutales, ácidas o tánicas tienen una mayor probabilidad de obtener puntuaciones altas. Por el contrario, `oak` y `sweet` presentan coeficientes negativos, lo que indica una asociación negativa con la probabilidad de alta puntuación, una vez controlado el resto de variables.
+
+La interpretación de los coeficientes asociados a las variables textuales debe realizarse con cautela. Aunque algunas categorías, como las notas especiadas, cítricas, frutales o de acidez, aparecen asociadas positivamente con la probabilidad de obtener una puntuación alta, esta relación no puede interpretarse como un efecto causal de dichos atributos sobre la puntuación. Dado que la descripción y la puntuación son generadas simultáneamente por el mismo catador, parte de esta asociación puede reflejar la forma en que el evaluador justifica o acompaña verbalmente una puntuación elevada.
+
+El coeficiente del precio sigue siendo positivo, elevado y altamente significativo. Por tanto, incluso después de controlar por país, catador, variedad y características sensoriales, el precio mantiene una fuerte asociación con la probabilidad de obtener una puntuación alta. Esto refuerza la idea de que el precio recoge información adicional no observada en el modelo, como reputación, posicionamiento comercial o atributos de calidad no capturados directamente por las variables disponibles.
+
+## Comparación de modelos
+
+La evolución de los modelos muestra una mejora progresiva del ajuste, especialmente al incorporar la variedad y las características extraídas de la descripción textual. El AIC disminuye a medida que se incorporan variables explicativas relevantes y el valor del Pseudo-$R^2$ de McFadden, lo que indica que los modelos ampliados describen mejor la probabilidad de obtener una puntuación alta.
+
+Al mismo tiempo, el coeficiente asociado al logaritmo del precio se mantiene positivo y significativo en todas las especificaciones (de hecho se incrementa en todos los modelos sucesivos): la relación entre precio y alta puntuación es robusta a la inclusión progresiva de controles.
+
+```{r}
+
+# Odds ratio del precio en el modelo final
+# exp(coef(modelo_4)["log(price)"])
+
+# Cambio en las odds asociado a duplicar el precio
+# exp(coef(modelo_4)["log(price)"] * log(2))
+
+```
+
+En el modelo final, duplicar el precio del vino se asocia con un incremento muy importante en las odds de obtener una puntuación alta. De nuevo, esta interpretación debe entenderse como asociación condicional, no como efecto causal.
+
+## Análisis de robustez
+
+### Modelo lineal con puntuación continua
+
+Como análisis de robustez, se estima adicionalmente un modelo lineal por mínimos cuadrados ordinarios empleando la puntuación original del vino como variable dependiente continua. Esta especificación permite aprovechar toda la variación disponible en la escala de puntos y sirve como contraste frente a la transformación binaria utilizada en los modelos logit.
+
+```{r}
+
+modelsummary(
+  modelo_mco,
+  stars = TRUE,
+  statistic = "std.error",
+  coef_map = c(
+    "log(price)" = "Log(precio)",
+    "fruity" = "Notas frutales",
+    "citrus" = "Cítricos",
+    "oak" = "Madera",
+    "tannin" = "Taninos",
+    "spice" = "Especias",
+    "sweet" = "Dulzor",
+    "acid" = "Acidez/frescura",
+    "berry" = "Frutos rojos"
+  ),
+  gof_map = c("nobs", "r.squared", "adj.r.squared", "aic"),
+  title = "Tabla 6.- Modelo lineal con puntuación continua"
+)
+
+```
+
+El coeficiente estimado para el logaritmo del precio (tabla 6) es positivo y altamente significativo ($\beta$=2.833, p<0.001). Dado que la variable explicativa se encuentra en logaritmos, el resultado implica que un incremento del 10% en el precio se asocia aproximadamente con un aumento de 0.28 puntos en la puntuación otorgada al vino. Este resultado es consistente con las estimaciones obtenidas mediante modelos logit y confirma que la asociación positiva entre precio y calidad percibida no depende de la transformación binaria de la variable dependiente.
+
+La estimación mediante mínimos cuadrados ordinarios permite utilizar toda la información contenida en la escala original de puntuaciones (80–100 puntos), evitando la pérdida de información derivada de la dicotomización de la variable dependiente. Los resultados obtenidos son plenamente coherentes con los del modelo logit, ya que el precio mantiene un efecto positivo, estadísticamente significativo y de magnitud relevante. Esto sugiere que las conclusiones principales del trabajo son robustas a la elección de la especificación econométrica.
+
+El modelo lineal alcanza un $R^2$ de 0.476, lo que indica que las variables incluidas explican aproximadamente el 47.6% de la variabilidad observada en las puntuaciones. Dado el carácter subjetivo y multidimensional de las valoraciones de vino, este nivel de ajuste puede considerarse razonablemente elevado.
+
+### Sensibilidad al umbral de clasificación
+
+Como se ha señalado anteriormente, la elección de 90 puntos como umbral para definir una puntuación alta responde a una convención ampliamente utilizada en el sector, pero sigue siendo una decisión necesariamente arbitraria. Con el fin de comprobar la robustez de los resultados, se reestima el Modelo 1 utilizando puntos de corte alternativos de 88 y 92 puntos (tabla 7). Si las conclusiones principales permanecen estables, ello proporcionará evidencia adicional de que los resultados no dependen de la elección específica del umbral de clasificación.
+
+```{r}
+
+modelos_robustez <- list(
+  "Umbral 88" = modelo_4_88,
+  "Umbral 90" = modelo_4,
+  "Umbral 92" = modelo_4_92
+)
+
+modelsummary(
+  modelos_robustez,
+  exponentiate = FALSE,
+  stars = TRUE,
+  statistic = "std.error",
+  coef_map = c(
+    "log(price)" = "Log(precio)",
+
+    "fruity" = "Notas frutales",
+    "citrus" = "Cítricos",
+    "oak" = "Madera",
+    "tannin" = "Taninos",
+    "spice" = "Especias",
+    "sweet" = "Dulzor",
+    "acid" = "Acidez/frescura",
+    "berry" = "Frutos rojos"
+  ),
+  gof_map = c("nobs", "aic"),
+  title = "Tabla 7.- Robustez de los resultados ante umbrales alternativos"
+)
+
+```
+
+Con el fin de evaluar la sensibilidad de los resultados a la elección del umbral utilizado para definir una puntuación alta, se reestimó el modelo utilizando puntos de corte alternativos de 88 y 92 puntos. Los resultados se presentan en la Tabla 7.
+
+La evidencia obtenida muestra una notable estabilidad de los resultados. En particular, el coeficiente asociado al logaritmo del precio permanece positivo, estadísticamente significativo al 1% y de magnitud similar en las tres especificaciones. De hecho, el coeficiente aumenta gradualmente desde 2,377 para el umbral de 88 puntos hasta 2,587 para el umbral de 92 puntos, manteniéndose siempre dentro de un rango relativamente estrecho.
+
+Las variables organolépticas también conservan, en términos generales, los mismos signos e interpretación económica. Las notas especiadas, cítricas, de acidez y de frutos rojos mantienen una asociación positiva con la probabilidad de obtener una puntuación elevada, mientras que las referencias a madera y dulzor continúan mostrando una asociación negativa. Aunque algunas variables pierden significación estadística cuando se adopta un umbral más exigente de 92 puntos, la estructura general de los resultados permanece esencialmente inalterada.
+
+En conjunto, estos resultados sugieren que las conclusiones principales del trabajo no dependen de la elección específica de los 90 puntos como criterio de clasificación. Por tanto, la utilización de dicho umbral puede considerarse una decisión razonable desde el punto de vista empírico, coherente con las prácticas habituales del sector y respaldada por la robustez observada en las estimaciones alternativas.
+
+## Discusión
+
+Los resultados obtenidos permiten extraer varias conclusiones relevantes.
+
+En primer lugar, el precio aparece de forma consistente como una variable fuertemente asociada a la probabilidad de obtener una puntuación alta. La asociación se mantiene incluso al controlar por país, catador, variedad y características organolépticas extraídas del texto. Esto sugiere que el precio contiene información relevante sobre la calidad percibida del vino, aunque también puede recoger otros elementos no observados como reputación, marca, escasez o posicionamiento en el mercado.
+
+Igualmente, la variedad de uva constituye un factor explicativo relevante. El modelo muestra diferencias significativas entre tipos de vino, lo que confirma que las características intrínsecas del producto influyen en las puntuaciones. Asimismo, parte de las diferencias inicialmente observadas entre países se reduce al incorporar la variedad, lo que indica que la composición del tipo de vino producido por cada país puede explicar parte de las diferencias geográficas.
+
+Los efectos asociados al catador son relevantes y persistentes. Esto apunta a la existencia de heterogeneidad en los criterios de evaluación. Aunque las puntuaciones se presentan como una medida de calidad, los resultados sugieren que también incorporan un componente subjetivo ligado al evaluador.
+
+Las variables construidas a partir de la descripción textual aportan valor explicativo adicional. La presencia de notas especiadas, frutales, ácidas o tánicas se asocia positivamente con la probabilidad de obtener una puntuación alta, mientras que las referencias a dulzor o madera se asocian negativamente en el modelo final. Este resultado muestra que la información cualitativa contenida en las reseñas puede incorporarse de forma útil en un análisis econométrico, aunque el método empleado sea una aproximación sencilla basada en palabras clave.
+
+En definitiva, si la inclusión de variables de control hubiese eliminado o reducido sustancialmente el efecto del precio, ello habría sugerido que la relación inicial entre precio y puntuación estaba mediada por características observables del vino. Sin embargo, dado que el coeficiente del precio permanece elevado y significativo, los resultados indican que el precio contiene información adicional relevante sobre la calidad percibida.
+
+### Discusión sobre la estabilidad del efecto del precio
+
+Un resultado especialmente interesante es que el coeficiente asociado al logaritmo del precio no disminuye al incorporar progresivamente variables de control, sino que aumenta ligeramente. En el Modelo 1, estimado únicamente con el precio, el coeficiente de log(price) es 2,217, mientras que en el Modelo 4 alcanza un valor de 2,459. Este comportamiento contrasta con lo que suele observarse cuando la inclusión de variables omitidas corrige una sobreestimación inicial del efecto de interés.
+
+Una posible explicación es que algunas de las variables incorporadas actúen como variables supresoras, eliminando parte de la variabilidad no relacionada con la calidad percibida y permitiendo identificar con mayor claridad la asociación entre precio y puntuación. Sin embargo, una interpretación más plausible en este contexto es que el precio contiene información distinta de la recogida por las variables de control. Aunque el país de origen, la variedad de uva, el catador o las características organolépticas ayudan a explicar las puntuaciones, el precio parece reflejar además otros elementos difíciles de observar directamente, como la reputación de la bodega, el prestigio de determinadas denominaciones, la escasez relativa del producto, la estrategia de posicionamiento comercial o expectativas previas de calidad por parte de consumidores y expertos.
+
+Por tanto, los resultados sugieren que el precio no actúa únicamente como un sustituto de otras características observables del vino, sino que proporciona información adicional relevante para explicar la probabilidad de obtener una puntuación elevada.
+
+
+# Limitaciones
+
+El análisis presenta varias limitaciones que deben tenerse en cuenta.
+
+En primer lugar, el trabajo no identifica efectos causales. La principal razón es la posible endogeneidad del precio: los vinos pueden ser más caros porque son percibidos como mejores, pero también pueden recibir mejores puntuaciones porque pertenecen a segmentos de mayor precio, reputación o prestigio. Sin una estrategia de identificación adicional, como variables instrumentales no es posible separar completamente estos mecanismos. 
+
+Una segunda limitación relevante afecta a las variables derivadas del texto de las reseñas. Estas variables no proceden de una medición sensorial independiente, sino de la descripción redactada por el mismo catador que asigna la puntuación. Por ello, pueden estar afectadas por un problema de simultaneidad: la puntuación y el lenguaje de la reseña forman parte de un mismo juicio evaluativo. En este sentido, los resultados del Modelo 4 deben interpretarse como asociaciones entre determinados términos descriptivos y la probabilidad de obtener una puntuación alta, no como evidencia de que dichos atributos organolépticos causen directamente una mayor puntuación.
+
+El análisis depende de la información disponible en la base de datos. Algunas variables potencialmente relevantes, como añada, costes de producción, volumen producido, canal de distribución, reputación histórica de la bodega o condiciones climáticas, no están disponibles de forma homogénea.
+
+Igualmente, la explotación del texto mediante palabras clave es una aproximación simplificada. No captura la intensidad de los atributos, la presencia de negaciones ni relaciones semánticas más complejas. Aun así, ofrece una forma transparente e interpretable de incorporar información cualitativa al modelo. 
+
+Una limitación adicional del estudio deriva de la propia naturaleza de la base de datos utilizada. Los vinos incluidos no constituyen una muestra aleatoria del universo de vinos disponibles en el mercado, sino únicamente aquellos que fueron seleccionados y reseñados por *Wine Enthusiast*. Además, la puntuación mínima observada en la muestra es de 80 puntos, lo que sugiere que la publicación no suele incluir vinos de calidad claramente inferior. Por tanto, los resultados obtenidos deben interpretarse como válidos para el conjunto de vinos considerados suficientemente relevantes para ser reseñados por la revista, y no necesariamente para el conjunto de todos los vinos existentes en el mercado.
+
+La variable identificadora del catador (taster_name) presenta un número elevado de valores ausentes, concentrados principalmente en uno de los ficheros originales de la base de datos. Para garantizar la comparabilidad entre especificaciones, todos los modelos se estimaron sobre la misma muestra de observaciones con información completa para esta variable. Esta decisión evita que las diferencias entre modelos puedan atribuirse a cambios en la composición de la muestra.
+
+No obstante, la muestra finalmente analizada puede no ser completamente representativa del conjunto original de vinos disponibles en la base de datos. Si la ausencia de información sobre el catador estuviera relacionada con características específicas de determinados vinos, podría existir algún grado de sesgo de selección. Por ello, los resultados deben interpretarse como válidos para la submuestra de vinos con información completa sobre el evaluador.
+
+Finalmente, el uso de categorías agrupadas para país y variedad mejora la estabilidad del modelo, pero implica una pérdida de detalle respecto a las categorías originales. Esta decisión responde a un equilibrio entre precisión, interpretabilidad y robustez.
+
+# Conclusiones
+
+El trabajo muestra que el precio del vino está fuertemente asociado con la probabilidad de obtener una puntuación alta en las reseñas de *Wine Enthusiast*. Esta relación se mantiene tras introducir controles por país, catador, variedad y características organolépticas derivadas de la descripción textual. Por tanto, el precio actúa como un indicador robusto de calidad percibida, aunque no debe interpretarse como un determinante causal directo.
+
+Los resultados también muestran que la calidad percibida del vino no depende únicamente del precio. La variedad de uva, el origen geográfico, el catador y determinadas características sensoriales aportan información relevante. En particular, las notas especiadas, frutales, ácidas y tánicas se asocian positivamente con la probabilidad de obtener una puntuación elevada, mientras que las notas dulces o de madera muestran una asociación negativa en la especificación final.
+
+En conjunto, el análisis confirma que las puntuaciones de vino reflejan una combinación de factores observables e inobservables. El precio recoge parte de esa información, pero no agota la explicación de las puntuaciones. Desde el punto de vista metodológico, el trabajo muestra además que las descripciones textuales pueden transformarse en variables cuantitativas útiles para el análisis econométrico.
+
+La estabilidad e incluso el incremento del coeficiente del precio al introducir controles sucesivos constituye una de las principales evidencias del trabajo y sugiere que el precio contiene información adicional sobre la calidad percibida que no queda completamente capturada por las demás variables observadas.
+
+Como futuras líneas de investigación, sería interesante analizar la relación inversa entre puntuaciones y precios, incorporar información temporal o de añadas y utilizar técnicas más avanzadas de procesamiento de lenguaje natural.
+
+# Agradecimientos
+
+Quiero expresar mi más sincero agradecimiento a los profesores doctores Rubén Osuna y José María Labeaga por su orientación, disponibilidad y apoyo a lo largo de la realización de este trabajo. Sus comentarios, sugerencias y observaciones críticas han contribuido de manera decisiva a mejorar tanto el planteamiento metodológico como la interpretación de los resultados. Agradezco especialmente el rigor y la profundidad de sus revisiones, que me han permitido reflexionar sobre numerosos aspectos del análisis y enriquecer significativamente la calidad final del estudio. Cualquier error u omisión que pudiera permanecer es responsabilidad exclusiva del autor.
+
+El autor agradece el uso de herramientas de inteligencia artificial generativa (ChatGPT, OpenAI) como apoyo en tareas de programación, depuración de código, revisión de redacción y discusión metodológica. Todas las decisiones relativas al diseño de la investigación, selección de variables, estimación de modelos, interpretación de resultados y redacción final del trabajo han sido realizadas y supervisadas por el autor.
+
+# Referencias bibliográficas
+
+Ashenfelter, O. (2008). Predicting the quality and prices of Bordeaux wine. *The Economic Journal, 118*(529), F174–F184.
+
+Bodington, J. C. (2022). A maximum entropy estimate of uncertainty about a wine rating: What can be deduced about the shape of a latent distribution from one observation? *Journal of Wine Economics, 17*(4), 296–310. https://doi.org/10.1017/jwe.2022.55
+
+Castriota, S., Corsi, S., Frumento, P., & Ruggeri, G. (2022). Does quality pay off? “Superstar” wines and the uncertain price premium across quality grades. *Journal of Wine Economics, 17*, 141–158. https://doi.org/10.1017/jwe.2022.21
+
+Combris, P., Lecocq, S., & Visser, M. (1997). Estimation of a hedonic price equation for Bordeaux wine: Does quality matter? *The Economic Journal, 107*(441), 390–402.
+
+Combris, P., Lecocq, S., & Visser, M. (2000). Estimation of a hedonic price equation for Burgundy wine. *Applied Economics, 32*(8), 961–967.
+
+De Nicoló, G. (2025). Wine ratings and commercial reality. *Journal of Wine Economics, 20*(1), 1–25. https://doi.org/10.1017/jwe.2024.27
+
+Goldstein, R., Almenberg, J., Dreber, A., Emerson, J. W., Herschkowitsch, A., & Katz, J. (2008). Do more expensive wines taste better? Evidence from a large sample of blind tastings. *Journal of Wine Economics, 3*(1), 1–9.
+
+Lecocq, S., & Visser, M. (2006). What determines wine prices: Objective vs. sensory characteristics. *Journal of Wine Economics, 1*(1), 42–56.
+
+Masset, P., & Raub, S. (2023). The impact of wine tasters’ expectations on wine quality ratings and willingness-to-pay. *Journal of Wine Economics, 18*(2), 156–172. https://doi.org/10.1017/jwe.2023.15
+
+Oczkowski, E. (1994). A hedonic price function for Australian premium wine. *Australian Journal of Agricultural Economics, 38*(1), 93–110.
+
+Oczkowski, E. (2001). Hedonic wine price functions and measurement error. *Economic Record, 77*(239), 374–382.
+
+Storchmann, K. (2012). Wine economics. *Journal of Wine Economics, 7*(1), 1–33. https://doi.org/10.1017/jwe.2012.8
+
+Zynicide. (2017). *Wine Reviews dataset* [Data set]. Kaggle. https://www.kaggle.com/datasets/zynicide/wine-reviews
+
+# Anexos
+
+## A1: Análisis descriptivo
+
+### Variables numéricas
+
+```{r}
+
+vars_numeric <- names(datos_modelo)[
+  sapply(datos_modelo, is.numeric) &
+  names(datos_modelo) != "X"
+]
+
+resumen_numericas <- lapply(vars_numeric, function(v) {
+
+  x <- datos_modelo[[v]]
+
+  data.frame(
+    Variable = v,
+    N = sum(!is.na(x)),
+    N_missing = sum(is.na(x)),
+    Minimo = min(x, na.rm = TRUE),
+    Q1 = quantile(x, 0.25, na.rm = TRUE),
+    Mediana = median(x, na.rm = TRUE),
+    Media = mean(x, na.rm = TRUE),
+    Q3 = quantile(x, 0.75, na.rm = TRUE),
+    Maximo = max(x, na.rm = TRUE),
+    SD = sd(x, na.rm = TRUE),
+    check.names = FALSE
+  )
+
+}) %>%
+  bind_rows()
+
+resumen_numericas %>%
+  gt() %>%
+  tab_header(
+    title = md("Tabla 8.- Estadísticos descriptivos de variables numéricas")
+  ) %>%
+  cols_label(
+    Variable = "Variable",
+    N = "N",
+    N_missing = "Missing",
+    Minimo = "Mínimo",
+    Q1 = "Q1",
+    Mediana = "Mediana",
+    Media = "Media",
+    Q3 = "Q3",
+    Maximo = "Máximo",
+    SD = "Desv. estándar"
+  ) %>%
+  fmt_number(
+    columns = c(Minimo, Q1, Mediana, Media, Q3, Maximo, SD),
+    decimals = 2
+  ) %>%
+  fmt_number(
+    columns = c(N, N_missing),
+    decimals = 0
+  )
+```
+
+### Variables categóricas
+
+```{r}
+tabla_gt(
+  tabla_frecuencias(datos_modelo, country, 20),
+  "Tabla 9.- Distribución de países",
+  "country"
+)
+
+tabla_gt(
+  tabla_frecuencias(datos_modelo, variety, 20),
+  "Tabla 10.- Distribución de variedades",
+  "variety"
+)
+
+tabla_gt(
+  tabla_frecuencias(datos_modelo, taster_name, 20),
+  "Tabla 11.- Distribución de catadores",
+  "taster_name"
+)
+
+
+```
+
+
+## A2: Variables excluidas del modelo final
+
+No se incorporan directamente algunas variables disponibles por razones de interpretación y estabilidad estadística:
+
+- `winery`: número muy elevado de niveles, lo que generaría miles de indicadores y riesgo de sobreajuste.
+- `province` y `region_1`: elevada cardinalidad y fuerte relación con el país de origen.
+- `region_2`: alto número de valores perdidos y aplicabilidad limitada a determinadas zonas.
+- `designation` y `title`: texto semi-estructurado, parcialmente redundante con otras variables.
+- `taster_twitter_handle`: redundante con `taster_name`.
+- `source`: identifica el fichero de procedencia, pero no tiene interpretación económica directa en el modelo final.
+
+## A3: Resultados completos de las estimaciones
+
+Con el fin de facilitar la lectura del texto principal, las tablas siguientes presentan los coeficientes completos estimados para cada una de las especificaciones consideradas. La Tabla 1 del cuerpo principal muestra una versión resumida de los resultados más relevantes.
+
+### Modelo 1: Precio y probabilidad de alta puntuación
+
+```{r}
+
+#| echo: false
+#| results: asis
+#| message: false
+#| warning: false
+
+modelsummary(
+  modelo_1,
+  exponentiate = FALSE,
+  stars = TRUE,
+  statistic = "std.error",
+  title = "Tabla 12.- Modelo 1: precio y probabilidad de alta puntuación",
+  gof_omit = ".*",
+  add_rows = data.frame(
+    term = c(
+      "Observaciones",
+      "Null deviance",
+      "Residual deviance",
+      "AIC",
+      "Pseudo R² (McFadden)"
+    ),
+    value = c(
+      nobs(modelo_1),
+      round(modelo_1$null.deviance,0),
+      round(modelo_1$deviance,0),
+      round(AIC(modelo_1),0),
+      round(pscl::pR2(modelo_1)["McFadden"],3)
+    )
+  )
+)
+
+```
+
+### Modelo 2: Incorporación de controles por país y catador
+
+```{r}
+
+#| echo: false
+#| results: asis
+#| message: false
+#| warning: false
+
+modelsummary(
+  modelo_2,
+  exponentiate = FALSE,
+  stars = TRUE,
+  statistic = "std.error",
+  title = "Tabla 13.- Modelo 2: controles por país y catador",
+  gof_omit = ".*",
+  add_rows = data.frame(
+    term = c(
+      "Observaciones",
+      "Null deviance",
+      "Residual deviance",
+      "AIC",
+      "Pseudo R² (McFadden)"
+    ),
+    value = c(
+      nobs(modelo_2),
+      round(modelo_2$null.deviance,0),
+      round(modelo_2$deviance,0),
+      round(AIC(modelo_2),0),
+      round(pscl::pR2(modelo_2)["McFadden"],3)
+    )
+  )
+)
+
+```
+
+### Modelo 3: Incorporación de controles por variedad
+
+```{r}
+
+#| echo: false
+#| results: asis
+#| message: false
+#| warning: false
+
+modelsummary(
+  modelo_3,
+  exponentiate = FALSE,
+  stars = TRUE,
+  statistic = "std.error",
+  title = "Tabla 14.- Modelo 3: controles por país, catador y variedad",
+  gof_omit = ".*",
+  add_rows = data.frame(
+    term = c(
+      "Observaciones",
+      "Null deviance",
+      "Residual deviance",
+      "AIC",
+      "Pseudo R² (McFadden)"
+    ),
+    value = c(
+      nobs(modelo_3),
+      round(modelo_3$null.deviance,0),
+      round(modelo_3$deviance,0),
+      round(AIC(modelo_3),0),
+      round(pscl::pR2(modelo_3)["McFadden"],3)
+    )
+  )
+)
+
+```
+
+### Modelo 4: Incorporación de características organolépticas
+
+```{r}
+
+#| echo: false
+#| results: asis
+#| message: false
+#| warning: false
+
+modelsummary(
+  modelo_4,
+  exponentiate = FALSE,
+  stars = TRUE,
+  statistic = "std.error",
+  title = "Tabla 15.- Modelo 4: controles completos y variables organolépticas",
+  gof_omit = ".*",
+  add_rows = data.frame(
+    term = c(
+      "Observaciones",
+      "Null deviance",
+      "Residual deviance",
+      "AIC",
+      "Pseudo R² (McFadden)"
+    ),
+    value = c(
+      nobs(modelo_4),
+      round(modelo_4$null.deviance,0),
+      round(modelo_4$deviance,0),
+      round(AIC(modelo_4),0),
+      round(pscl::pR2(modelo_4)["McFadden"],3)
+    )
+  )
+)
+
+```
+
+## Código fuente
+
+El código fuente en R utilizado se encuentra disponible en: https://github.com/rpalomino2003/microeconometria26.git
